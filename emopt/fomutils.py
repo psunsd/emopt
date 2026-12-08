@@ -2025,6 +2025,27 @@ def power_norm_dFdx_3D(sim, f, domain, dfdEx, dfdEy, dfdEz, dfdHx, dfdHy, dfdHz)
     # clean up
     del Ex; del Ey; del Hx; del Hy
 
+    # Lossy materials: the source power also contains the absorbed power
+    #   P_abs = 1/(2R) * sum(Im[eps]*|E|^2) * dx*dy*dz
+    # (see FDTD.get_source_power). It is defined on the raw Yee-grid fields, so
+    # its derivative needs no interpolation correction.
+    if(NOT_PARALLEL and getattr(sim, '_complex_eps', False)):
+        ldom = sim.get_loss_domain(sim._power_volume)
+        if(ldom is not None):
+            eshape = [sim.Nz, sim.Ny, sim.Nx]
+            coeff = -1 * f / Psrc**2 * 0.5 * dx * dy * dz / sim._R
+            dPdE = []
+            for comp, eps in zip((FieldComponent.Ex, FieldComponent.Ey,
+                                  FieldComponent.Ez),
+                                 (sim._eps_x, sim._eps_y, sim._eps_z)):
+                E = sim.get_field(comp, ldom)
+                eps_i = np.reshape(eps.getArray(), eshape)[ldom.i, ldom.j, ldom.k].imag
+                dPdE.append(coeff * eps_i * np.conj(E))
+
+            zeros = np.zeros(ldom.shape, dtype=np.complex128)
+            adj_sources.append((dPdE[0], dPdE[1], dPdE[2], zeros, zeros, zeros))
+            adj_domains.append(ldom)
+
     return [adj_sources, adj_domains]
 
 def power_norm_dFdx(sim, f, dfdA1, dfdA2, dfdA3):

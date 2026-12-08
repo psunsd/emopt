@@ -114,8 +114,9 @@ class FDTD(MaxwellSolver):
 
     Notes
     -----
-    1. Complex materials are not yet supported, however they will be in the
-    future!
+    1. Complex (lossy) permittivities are supported when complex_eps=True.
+    Im[eps] > 0 corresponds to loss. With complex_eps=False only the real part
+    of the permittivity is used.
 
     2. Because of how power is computed, you should not do any calculations
     within 1 grid cells of the PMLs
@@ -126,8 +127,8 @@ class FDTD(MaxwellSolver):
     number of time steps using Nmax.
 
     4. Power is currently computed using a transmission box which is placed 1
-    grid cell within the PML regions and does not account for material
-    absorption.
+    grid cell within the PML regions. When complex_eps=True, the power absorbed
+    by lossy materials inside this box is added.
 
     Parameters
     ----------
@@ -359,6 +360,7 @@ class FDTD(MaxwellSolver):
 
         # set whether or not materials are complex valued
         libFDTD.FDTD_set_complex_eps(self._libfdtd, complex_eps)
+        self._complex_eps = complex_eps
 
         # set the number of GPUs used for the simulation, which cannot exceed the total number of available GPUS Ngpus
         libFDTD.FDTD_set_gpus_count(self._libfdtd, gpus_count)
@@ -1860,7 +1862,100 @@ class FDTD(MaxwellSolver):
             Psrc += Pz
         del Ex; del Ey; del Hx; del Hy
 
+        # With lossy materials, the power absorbed inside the flux box is also
+        # part of the power delivered by the source.
+        if(self._complex_eps and NOT_PARALLEL):
+            self._power_volume = DomainCoordinates(xmin, xmax, ymin, ymax,
+                                                   zmin, zmax, dx, dy, dz)
+            Psrc += self.get_absorbed_power(self._power_volume)
+
         return Psrc
+
+    def get_loss_domain(self, domain=None):
+        """Get the bounding box of the lossy (Im[eps] != 0) grid cells.
+
+        Parameters
+        ----------
+        domain : misc.DomainCoordinates (optional)
+            Restrict the search to this domain. If None, search the whole
+            simulation domain. (default = None)
+
+        Returns
+        -------
+        misc.DomainCoordinates or None
+            The smallest domain containing all lossy cells, or None if there
+            are none (master node only).
+        """
+        if(not NOT_PARALLEL): return None
+
+        if(domain is None):
+            i1 = 0; i2 = self._Nz
+            j1 = 0; j2 = self._Ny
+            k1 = 0; k2 = self._Nx
+        else:
+            i1 = max(domain.i1, 0); i2 = min(domain.i2, self._Nz)
+            j1 = max(domain.j1, 0); j2 = min(domain.j2, self._Ny)
+            k1 = max(domain.k1, 0); k2 = min(domain.k2, self._Nx)
+
+        shape = [self._Nz, self._Ny, self._Nx]
+        lossy = np.zeros([i2-i1, j2-j1, k2-k1], dtype=bool)
+        for eps in (self._eps_x, self._eps_y, self._eps_z):
+            eps = np.reshape(eps.getArray(), shape)
+            lossy |= (eps[i1:i2, j1:j2, k1:k2].imag != 0)
+
+        if(not lossy.any()): return None
+
+        ii = np.where(lossy.any(axis=(1,2)))[0]
+        jj = np.where(lossy.any(axis=(0,2)))[0]
+        kk = np.where(lossy.any(axis=(0,1)))[0]
+
+        ldom = DomainCoordinates(0, 0, 0, 0, 0, 0, self._dx, self._dy, self._dz)
+        # plain python ints (these indices end up in ctypes calls)
+        ldom.set_region(int(k1+kk[0]), int(k1+kk[-1]+1),
+                        int(j1+jj[0]), int(j1+jj[-1]+1),
+                        int(i1+ii[0]), int(i1+ii[-1]+1),
+                        self._dx, self._dy, self._dz)
+        return ldom
+
+    def get_absorbed_power(self, domain=None):
+        """Get the power absorbed by lossy materials.
+
+        The absorbed power is
+
+            P_abs = 1/(2R) * sum( Im[eps_x]|Ex|^2 + Im[eps_y]|Ey|^2 +
+                                  Im[eps_z]|Ez|^2 ) * dx*dy*dz
+
+        with R = wavelength/(2*pi). It is evaluated with the raw
+        (uninterpolated) forward fields and the permittivities at the same
+        Yee-cell positions, and has the same units as the value returned by
+        :def:`get_source_power`.
+
+        Parameters
+        ----------
+        domain : misc.DomainCoordinates (optional)
+            The volume in which the absorbed power is computed. If None, use
+            the whole simulation domain (including PMLs). (default = None)
+
+        Returns
+        -------
+        float
+            The absorbed power (master node only).
+        """
+        if(not NOT_PARALLEL): return MathDummy()
+
+        ldom = self.get_loss_domain(domain)
+        if(ldom is None): return 0.0
+
+        shape = [self._Nz, self._Ny, self._Nx]
+        Pabs = 0.0
+        for comp, eps in zip((FieldComponent.Ex, FieldComponent.Ey, FieldComponent.Ez),
+                             (self._eps_x, self._eps_y, self._eps_z)):
+            E = self.get_field(comp, ldom)
+            eps_i = np.reshape(eps.getArray(), shape)[ldom.i, ldom.j, ldom.k].imag
+            Pabs += np.sum(eps_i * (E.real**2 + E.imag**2))
+            del E
+
+        return 0.5*self._dx*self._dy*self._dz/self._R * Pabs
 
     def get_A_diag(self):
         """Get a representation of the diagonal of the discretized Maxwell's

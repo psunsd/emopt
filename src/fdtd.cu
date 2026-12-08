@@ -406,6 +406,8 @@ __global__ void kernel_update_H(kernelpar *kpar)
     }
 }
 
+// LOSSY=false: real permittivity (original code path); LOSSY=true: complex permittivity
+template <bool LOSSY>
 __global__ void kernel_update_E(kernelpar *kpar)
 {
 //     1D grid of 1D blocks
@@ -491,18 +493,39 @@ __global__ void kernel_update_E(kernelpar *kpar)
     }
 
     // update fields
-    b_x = kpar->dt/kpar->epsx[ind_global].real;
-    b_y = kpar->dt/kpar->epsy[ind_global].real;
-    b_z = kpar->dt/kpar->epsz[ind_global].real;
+    double a_x = 1.0, a_y = 1.0, a_z = 1.0;
+    if(LOSSY){
+        // eps = eps' + i*eps'' with eps'' > 0 for loss (exp(-i*omega*t) convention).
+        // E_{n+1} = a*E_n + b*curl(H),  b = 1/(eps'/dt + eps''/2),  a = (eps'/dt - eps''/2)*b
+        double odt = 1.0/kpar->dt, er, ei;
+        er = kpar->epsx[ind_global].real*odt; ei = 0.5*kpar->epsx[ind_global].imag;
+        b_x = 1.0/(er + ei); a_x = (er - ei)*b_x;
+        er = kpar->epsy[ind_global].real*odt; ei = 0.5*kpar->epsy[ind_global].imag;
+        b_y = 1.0/(er + ei); a_y = (er - ei)*b_y;
+        er = kpar->epsz[ind_global].real*odt; ei = 0.5*kpar->epsz[ind_global].imag;
+        b_z = 1.0/(er + ei); a_z = (er - ei)*b_z;
+    }
+    else{
+        b_x = kpar->dt/kpar->epsx[ind_global].real;
+        b_y = kpar->dt/kpar->epsy[ind_global].real;
+        b_z = kpar->dt/kpar->epsz[ind_global].real;
+    }
     dHzdy = kpar->odx * (kpar->Hz[ind_ijk] - kpar->Hz[ind_ijm1k]);
     dHydz = kpar->odx * (kpar->Hy[ind_ijk] - kpar->Hy[ind_im1jk]);
     dHxdz = kpar->odx * (kpar->Hx[ind_ijk] - kpar->Hx[ind_im1jk]);
     dHzdx = kpar->odx * (kpar->Hz[ind_ijk] - kpar->Hz[ind_ijkm1]);
     dHydx = kpar->odx * (kpar->Hy[ind_ijk] - kpar->Hy[ind_ijkm1]);
     dHxdy = kpar->odx * (kpar->Hx[ind_ijk] - kpar->Hx[ind_ijm1k]);
-    kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] + b_x * (dHzdy - dHydz);
-    kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] + b_y * (dHxdz - dHzdx);
-    kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] + b_z * (dHydx - dHxdy);
+    if(LOSSY){
+        kpar->Ex[ind_ijk] = a_x * kpar->Ex[ind_ijk] + b_x * (dHzdy - dHydz);
+        kpar->Ey[ind_ijk] = a_y * kpar->Ey[ind_ijk] + b_y * (dHxdz - dHzdx);
+        kpar->Ez[ind_ijk] = a_z * kpar->Ez[ind_ijk] + b_z * (dHydx - dHxdy);
+    }
+    else{
+        kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] + b_x * (dHzdy - dHydz);
+        kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] + b_y * (dHxdz - dHzdx);
+        kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] + b_z * (dHydx - dHxdy);
+    }
 
     // Update PML
     if (k + kpar->k0 < kpar->pml_xmin){
@@ -585,19 +608,19 @@ __global__ void kernel_update_E(kernelpar *kpar)
             srcind_src = (i-kpar->i0s[ii])*kpar->Js[ii]*kpar->Ks[ii] + (j-kpar->j0s[ii])*kpar->Ks[ii] + k - kpar->k0s[ii];
             if (kpar->t <= kpar->src_T){
                 src_t = sin(kpar->t + kpar->Jx[srcind_src+srcind_size_offset].imag)*((1+kpar->src_min)*exp(-(kpar->t-kpar->src_T)*(kpar->t-kpar->src_T)/kpar->src_k)-kpar->src_min);
-                kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] - src_t*kpar->Jx[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsx[ind_global].real;
+                kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] - (LOSSY ? src_t*kpar->Jx[srcind_src+srcind_size_offset].real*b_x : src_t*kpar->Jx[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsx[ind_global].real);
                 src_t = sin(kpar->t + kpar->Jy[srcind_src+srcind_size_offset].imag)*((1+kpar->src_min)*exp(-(kpar->t-kpar->src_T)*(kpar->t-kpar->src_T)/kpar->src_k)-kpar->src_min);
-                kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] - src_t*kpar->Jy[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsy[ind_global].real;
+                kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] - (LOSSY ? src_t*kpar->Jy[srcind_src+srcind_size_offset].real*b_y : src_t*kpar->Jy[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsy[ind_global].real);
                 src_t = sin(kpar->t + kpar->Jz[srcind_src+srcind_size_offset].imag)*((1+kpar->src_min)*exp(-(kpar->t-kpar->src_T)*(kpar->t-kpar->src_T)/kpar->src_k)-kpar->src_min);
-                kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] - src_t*kpar->Jz[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsz[ind_global].real;
+                kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] - (LOSSY ? src_t*kpar->Jz[srcind_src+srcind_size_offset].real*b_z : src_t*kpar->Jz[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsz[ind_global].real);
             }
             else{
                 src_t = sin(kpar->t + kpar->Jx[srcind_src+srcind_size_offset].imag);
-                kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] - src_t*kpar->Jx[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsx[ind_global].real;
+                kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] - (LOSSY ? src_t*kpar->Jx[srcind_src+srcind_size_offset].real*b_x : src_t*kpar->Jx[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsx[ind_global].real);
                 src_t = sin(kpar->t + kpar->Jy[srcind_src+srcind_size_offset].imag);
-                kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] - src_t*kpar->Jy[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsy[ind_global].real;
+                kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] - (LOSSY ? src_t*kpar->Jy[srcind_src+srcind_size_offset].real*b_y : src_t*kpar->Jy[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsy[ind_global].real);
                 src_t = sin(kpar->t + kpar->Jz[srcind_src+srcind_size_offset].imag);
-                kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] - src_t*kpar->Jz[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsz[ind_global].real;
+                kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] - (LOSSY ? src_t*kpar->Jz[srcind_src+srcind_size_offset].real*b_z : src_t*kpar->Jz[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsz[ind_global].real);
            }
         }
         srcind_size_offset += srcind_size;
@@ -1172,6 +1195,8 @@ __global__ void kernel_load_ghostlayerE(kernelpar *kpar)
     }
 }
 
+// LOSSY=false: real permittivity (original code path); LOSSY=true: complex permittivity
+template <bool LOSSY>
 __global__ void kernel_update_E_bulk(kernelpar *kpar)
 {
 //     1D grid of 1D blocks
@@ -1253,18 +1278,39 @@ __global__ void kernel_update_E_bulk(kernelpar *kpar)
     }
 
     // update fields
-    b_x = kpar->dt/kpar->epsx[ind_global].real;
-    b_y = kpar->dt/kpar->epsy[ind_global].real;
-    b_z = kpar->dt/kpar->epsz[ind_global].real;
+    double a_x = 1.0, a_y = 1.0, a_z = 1.0;
+    if(LOSSY){
+        // eps = eps' + i*eps'' with eps'' > 0 for loss (exp(-i*omega*t) convention).
+        // E_{n+1} = a*E_n + b*curl(H),  b = 1/(eps'/dt + eps''/2),  a = (eps'/dt - eps''/2)*b
+        double odt = 1.0/kpar->dt, er, ei;
+        er = kpar->epsx[ind_global].real*odt; ei = 0.5*kpar->epsx[ind_global].imag;
+        b_x = 1.0/(er + ei); a_x = (er - ei)*b_x;
+        er = kpar->epsy[ind_global].real*odt; ei = 0.5*kpar->epsy[ind_global].imag;
+        b_y = 1.0/(er + ei); a_y = (er - ei)*b_y;
+        er = kpar->epsz[ind_global].real*odt; ei = 0.5*kpar->epsz[ind_global].imag;
+        b_z = 1.0/(er + ei); a_z = (er - ei)*b_z;
+    }
+    else{
+        b_x = kpar->dt/kpar->epsx[ind_global].real;
+        b_y = kpar->dt/kpar->epsy[ind_global].real;
+        b_z = kpar->dt/kpar->epsz[ind_global].real;
+    }
     dHzdy = kpar->odx * (kpar->Hz[ind_ijk] - kpar->Hz[ind_ijm1k]);
     dHydz = kpar->odx * (kpar->Hy[ind_ijk] - kpar->Hy[ind_im1jk]);
     dHxdz = kpar->odx * (kpar->Hx[ind_ijk] - kpar->Hx[ind_im1jk]);
     dHzdx = kpar->odx * (kpar->Hz[ind_ijk] - kpar->Hz[ind_ijkm1]);
     dHydx = kpar->odx * (kpar->Hy[ind_ijk] - kpar->Hy[ind_ijkm1]);
     dHxdy = kpar->odx * (kpar->Hx[ind_ijk] - kpar->Hx[ind_ijm1k]);
-    kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] + b_x * (dHzdy - dHydz);
-    kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] + b_y * (dHxdz - dHzdx);
-    kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] + b_z * (dHydx - dHxdy);
+    if(LOSSY){
+        kpar->Ex[ind_ijk] = a_x * kpar->Ex[ind_ijk] + b_x * (dHzdy - dHydz);
+        kpar->Ey[ind_ijk] = a_y * kpar->Ey[ind_ijk] + b_y * (dHxdz - dHzdx);
+        kpar->Ez[ind_ijk] = a_z * kpar->Ez[ind_ijk] + b_z * (dHydx - dHxdy);
+    }
+    else{
+        kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] + b_x * (dHzdy - dHydz);
+        kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] + b_y * (dHxdz - dHzdx);
+        kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] + b_z * (dHydx - dHxdy);
+    }
 
     // Update PML
     if (k + kpar->k0 < kpar->pml_xmin){
@@ -1346,25 +1392,27 @@ __global__ void kernel_update_E_bulk(kernelpar *kpar)
             srcind_src = (i+kpar->i0-kpar->i0s[ii])*kpar->Js[ii]*kpar->Ks[ii] + (j+kpar->j0-kpar->j0s[ii])*kpar->Ks[ii] + k+kpar->k0- kpar->k0s[ii];
             if (kpar->t <= kpar->src_T){
                 src_t = sin(kpar->t + kpar->Jx[srcind_src+srcind_size_offset].imag)*((1+kpar->src_min)*exp(-(kpar->t-kpar->src_T)*(kpar->t-kpar->src_T)/kpar->src_k)-kpar->src_min);
-                kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] - src_t*kpar->Jx[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsx[ind_global].real;
+                kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] - (LOSSY ? src_t*kpar->Jx[srcind_src+srcind_size_offset].real*b_x : src_t*kpar->Jx[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsx[ind_global].real);
                 src_t = sin(kpar->t + kpar->Jy[srcind_src+srcind_size_offset].imag)*((1+kpar->src_min)*exp(-(kpar->t-kpar->src_T)*(kpar->t-kpar->src_T)/kpar->src_k)-kpar->src_min);
-                kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] - src_t*kpar->Jy[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsy[ind_global].real;
+                kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] - (LOSSY ? src_t*kpar->Jy[srcind_src+srcind_size_offset].real*b_y : src_t*kpar->Jy[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsy[ind_global].real);
                 src_t = sin(kpar->t + kpar->Jz[srcind_src+srcind_size_offset].imag)*((1+kpar->src_min)*exp(-(kpar->t-kpar->src_T)*(kpar->t-kpar->src_T)/kpar->src_k)-kpar->src_min);
-                kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] - src_t*kpar->Jz[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsz[ind_global].real;
+                kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] - (LOSSY ? src_t*kpar->Jz[srcind_src+srcind_size_offset].real*b_z : src_t*kpar->Jz[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsz[ind_global].real);
             }
             else{
                 src_t = sin(kpar->t + kpar->Jx[srcind_src+srcind_size_offset].imag);
-                kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] - src_t*kpar->Jx[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsx[ind_global].real;
+                kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] - (LOSSY ? src_t*kpar->Jx[srcind_src+srcind_size_offset].real*b_x : src_t*kpar->Jx[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsx[ind_global].real);
                 src_t = sin(kpar->t + kpar->Jy[srcind_src+srcind_size_offset].imag);
-                kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] - src_t*kpar->Jy[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsy[ind_global].real;
+                kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] - (LOSSY ? src_t*kpar->Jy[srcind_src+srcind_size_offset].real*b_y : src_t*kpar->Jy[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsy[ind_global].real);
                 src_t = sin(kpar->t + kpar->Jz[srcind_src+srcind_size_offset].imag);
-                kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] - src_t*kpar->Jz[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsz[ind_global].real;
+                kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] - (LOSSY ? src_t*kpar->Jz[srcind_src+srcind_size_offset].real*b_z : src_t*kpar->Jz[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsz[ind_global].real);
            }
         }
         srcind_size_offset += srcind_size;
     }
 }
 
+// LOSSY=false: real permittivity (original code path); LOSSY=true: complex permittivity
+template <bool LOSSY>
 __global__ void kernel_update_E_border(kernelpar *kpar)
 {
 //     1D grid of 1D blocks
@@ -1461,18 +1509,39 @@ __global__ void kernel_update_E_border(kernelpar *kpar)
 
     // update fields
     int ind_border = i*kpar->J*kpar->K + j*kpar->K + k;
-    b_x = kpar->dt/kpar->epsx[ind_border].real;
-    b_y = kpar->dt/kpar->epsy[ind_border].real;
-    b_z = kpar->dt/kpar->epsz[ind_border].real;
+    double a_x = 1.0, a_y = 1.0, a_z = 1.0;
+    if(LOSSY){
+        // eps = eps' + i*eps'' with eps'' > 0 for loss (exp(-i*omega*t) convention).
+        // E_{n+1} = a*E_n + b*curl(H),  b = 1/(eps'/dt + eps''/2),  a = (eps'/dt - eps''/2)*b
+        double odt = 1.0/kpar->dt, er, ei;
+        er = kpar->epsx[ind_border].real*odt; ei = 0.5*kpar->epsx[ind_border].imag;
+        b_x = 1.0/(er + ei); a_x = (er - ei)*b_x;
+        er = kpar->epsy[ind_border].real*odt; ei = 0.5*kpar->epsy[ind_border].imag;
+        b_y = 1.0/(er + ei); a_y = (er - ei)*b_y;
+        er = kpar->epsz[ind_border].real*odt; ei = 0.5*kpar->epsz[ind_border].imag;
+        b_z = 1.0/(er + ei); a_z = (er - ei)*b_z;
+    }
+    else{
+        b_x = kpar->dt/kpar->epsx[ind_border].real;
+        b_y = kpar->dt/kpar->epsy[ind_border].real;
+        b_z = kpar->dt/kpar->epsz[ind_border].real;
+    }
     dHzdy = kpar->odx * (kpar->Hz[ind_ijk] - kpar->Hz[ind_ijm1k]);
     dHydz = kpar->odx * (kpar->Hy[ind_ijk] - kpar->Hy[ind_im1jk]);
     dHxdz = kpar->odx * (kpar->Hx[ind_ijk] - kpar->Hx[ind_im1jk]);
     dHzdx = kpar->odx * (kpar->Hz[ind_ijk] - kpar->Hz[ind_ijkm1]);
     dHydx = kpar->odx * (kpar->Hy[ind_ijk] - kpar->Hy[ind_ijkm1]);
     dHxdy = kpar->odx * (kpar->Hx[ind_ijk] - kpar->Hx[ind_ijm1k]);
-    kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] + b_x * (dHzdy - dHydz);
-    kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] + b_y * (dHxdz - dHzdx);
-    kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] + b_z * (dHydx - dHxdy);
+    if(LOSSY){
+        kpar->Ex[ind_ijk] = a_x * kpar->Ex[ind_ijk] + b_x * (dHzdy - dHydz);
+        kpar->Ey[ind_ijk] = a_y * kpar->Ey[ind_ijk] + b_y * (dHxdz - dHzdx);
+        kpar->Ez[ind_ijk] = a_z * kpar->Ez[ind_ijk] + b_z * (dHydx - dHxdy);
+    }
+    else{
+        kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] + b_x * (dHzdy - dHydz);
+        kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] + b_y * (dHxdz - dHzdx);
+        kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] + b_z * (dHydx - dHxdy);
+    }
 
     // Update PML
     if (k + kpar->k0 < kpar->pml_xmin){
@@ -1554,19 +1623,19 @@ __global__ void kernel_update_E_border(kernelpar *kpar)
             srcind_src = (i+kpar->i0-kpar->i0s[ii])*kpar->Js[ii]*kpar->Ks[ii] + (j+kpar->j0-kpar->j0s[ii])*kpar->Ks[ii] + k+kpar->k0- kpar->k0s[ii];
             if (kpar->t <= kpar->src_T){
                 src_t = sin(kpar->t + kpar->Jx[srcind_src+srcind_size_offset].imag)*((1+kpar->src_min)*exp(-(kpar->t-kpar->src_T)*(kpar->t-kpar->src_T)/kpar->src_k)-kpar->src_min);
-                kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] - src_t*kpar->Jx[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsx[ind_border].real;
+                kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] - (LOSSY ? src_t*kpar->Jx[srcind_src+srcind_size_offset].real*b_x : src_t*kpar->Jx[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsx[ind_border].real);
                 src_t = sin(kpar->t + kpar->Jy[srcind_src+srcind_size_offset].imag)*((1+kpar->src_min)*exp(-(kpar->t-kpar->src_T)*(kpar->t-kpar->src_T)/kpar->src_k)-kpar->src_min);
-                kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] - src_t*kpar->Jy[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsy[ind_border].real;
+                kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] - (LOSSY ? src_t*kpar->Jy[srcind_src+srcind_size_offset].real*b_y : src_t*kpar->Jy[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsy[ind_border].real);
                 src_t = sin(kpar->t + kpar->Jz[srcind_src+srcind_size_offset].imag)*((1+kpar->src_min)*exp(-(kpar->t-kpar->src_T)*(kpar->t-kpar->src_T)/kpar->src_k)-kpar->src_min);
-                kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] - src_t*kpar->Jz[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsz[ind_border].real;
+                kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] - (LOSSY ? src_t*kpar->Jz[srcind_src+srcind_size_offset].real*b_z : src_t*kpar->Jz[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsz[ind_border].real);
             }
             else{
                 src_t = sin(kpar->t + kpar->Jx[srcind_src+srcind_size_offset].imag);
-                kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] - src_t*kpar->Jx[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsx[ind_border].real;
+                kpar->Ex[ind_ijk] = kpar->Ex[ind_ijk] - (LOSSY ? src_t*kpar->Jx[srcind_src+srcind_size_offset].real*b_x : src_t*kpar->Jx[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsx[ind_border].real);
                 src_t = sin(kpar->t + kpar->Jy[srcind_src+srcind_size_offset].imag);
-                kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] - src_t*kpar->Jy[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsy[ind_border].real;
+                kpar->Ey[ind_ijk] = kpar->Ey[ind_ijk] - (LOSSY ? src_t*kpar->Jy[srcind_src+srcind_size_offset].real*b_y : src_t*kpar->Jy[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsy[ind_border].real);
                 src_t = sin(kpar->t + kpar->Jz[srcind_src+srcind_size_offset].imag);
-                kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] - src_t*kpar->Jz[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsz[ind_border].real;
+                kpar->Ez[ind_ijk] = kpar->Ez[ind_ijk] - (LOSSY ? src_t*kpar->Jz[srcind_src+srcind_size_offset].real*b_z : src_t*kpar->Jz[srcind_src+srcind_size_offset].real*kpar->dt/kpar->epsz[ind_border].real);
            }
         }
         srcind_size_offset += srcind_size;
@@ -2868,10 +2937,12 @@ void fdtd::FDTD::solve()
                     cudaEventRecord(e_time_event_list[device_id], compute_stream_list[device_id]);
 
                     cudaStreamWaitEvent(compute_stream_list[device_id], h_border_event_list[device_id], 0);
-                    kernel_update_E_bulk <<< _griddim_list[device_id], blockdim, 0, compute_stream_list[device_id] >>> (_kpar_list[device_id]);
+                    if(_complex_eps) kernel_update_E_bulk<true> <<< _griddim_list[device_id], blockdim, 0, compute_stream_list[device_id] >>> (_kpar_list[device_id]);
+                    else kernel_update_E_bulk<false> <<< _griddim_list[device_id], blockdim, 0, compute_stream_list[device_id] >>> (_kpar_list[device_id]);
 
                     cudaStreamWaitEvent(sync_stream_list[device_id], e_time_event_list[device_id], 0);
-                    kernel_update_E_border <<< _griddimghost_list[device_id], blockdim, 0, sync_stream_list[device_id] >>> (_kpar_list[device_id]);
+                    if(_complex_eps) kernel_update_E_border<true> <<< _griddimghost_list[device_id], blockdim, 0, sync_stream_list[device_id] >>> (_kpar_list[device_id]);
+                    else kernel_update_E_border<false> <<< _griddimghost_list[device_id], blockdim, 0, sync_stream_list[device_id] >>> (_kpar_list[device_id]);
                     cudaEventRecord(e_border_event_list[device_id], sync_stream_list[device_id]);
                     
                     if(_gpus_count>1){
@@ -3071,10 +3142,12 @@ void fdtd::FDTD::solve()
                     cudaEventRecord(e_time_event_list[device_id], compute_stream_list[device_id]);
 
                     cudaStreamWaitEvent(compute_stream_list[device_id], h_border_event_list[device_id], 0);
-                    kernel_update_E_bulk <<< _griddim_list[device_id], blockdim, 0, compute_stream_list[device_id] >>> (_kpar_list[device_id]);
+                    if(_complex_eps) kernel_update_E_bulk<true> <<< _griddim_list[device_id], blockdim, 0, compute_stream_list[device_id] >>> (_kpar_list[device_id]);
+                    else kernel_update_E_bulk<false> <<< _griddim_list[device_id], blockdim, 0, compute_stream_list[device_id] >>> (_kpar_list[device_id]);
 
                     cudaStreamWaitEvent(sync_stream_list[device_id], e_time_event_list[device_id], 0);
-                    kernel_update_E_border <<< _griddimghost_list[device_id], blockdim, 0, sync_stream_list[device_id] >>> (_kpar_list[device_id]);
+                    if(_complex_eps) kernel_update_E_border<true> <<< _griddimghost_list[device_id], blockdim, 0, sync_stream_list[device_id] >>> (_kpar_list[device_id]);
+                    else kernel_update_E_border<false> <<< _griddimghost_list[device_id], blockdim, 0, sync_stream_list[device_id] >>> (_kpar_list[device_id]);
                     cudaEventRecord(e_border_event_list[device_id], sync_stream_list[device_id]);
                     
                     if(_gpus_count>1){
@@ -3213,10 +3286,12 @@ void fdtd::FDTD::solve()
                     cudaEventRecord(e_time_event_list[device_id], compute_stream_list[device_id]);
 
                     cudaStreamWaitEvent(compute_stream_list[device_id], h_border_event_list[device_id], 0);
-                    kernel_update_E_bulk <<< _griddim_list[device_id], blockdim, 0, compute_stream_list[device_id] >>> (_kpar_list[device_id]);
+                    if(_complex_eps) kernel_update_E_bulk<true> <<< _griddim_list[device_id], blockdim, 0, compute_stream_list[device_id] >>> (_kpar_list[device_id]);
+                    else kernel_update_E_bulk<false> <<< _griddim_list[device_id], blockdim, 0, compute_stream_list[device_id] >>> (_kpar_list[device_id]);
 
                     cudaStreamWaitEvent(sync_stream_list[device_id], e_time_event_list[device_id], 0);
-                    kernel_update_E_border <<< _griddimghost_list[device_id], blockdim, 0, sync_stream_list[device_id] >>> (_kpar_list[device_id]);
+                    if(_complex_eps) kernel_update_E_border<true> <<< _griddimghost_list[device_id], blockdim, 0, sync_stream_list[device_id] >>> (_kpar_list[device_id]);
+                    else kernel_update_E_border<false> <<< _griddimghost_list[device_id], blockdim, 0, sync_stream_list[device_id] >>> (_kpar_list[device_id]);
                     cudaEventRecord(e_border_event_list[device_id], sync_stream_list[device_id]);
                     
                     if(_gpus_count>1){
@@ -3458,7 +3533,8 @@ void fdtd::FDTD::update_E(int n, double t)
     _kpar_host->src_k = _src_k;
 
     gpuErrchk(cudaMemcpy(_kpar_device,_kpar_host, sizeof(kernelpar), cudaMemcpyHostToDevice));
-    kernel_update_E <<< ceil(_I*_J*_K/128.0), 128 >>> (_kpar_device);
+    if(_complex_eps) kernel_update_E<true> <<< ceil(_I*_J*_K/128.0), 128 >>> (_kpar_device);
+    else kernel_update_E<false> <<< ceil(_I*_J*_K/128.0), 128 >>> (_kpar_device);
 }
 
 ///////////////////////////////////////////////////////////////////////////

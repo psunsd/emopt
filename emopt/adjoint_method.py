@@ -2896,9 +2896,10 @@ class AdjointMethodPNF3D(AdjointMethod):
     """Define an AdjointMethod object for a figure of merit which contains
     power normalization in 3D problems.
 
-    In 3D, lossy materials are not supported. As a result, power normalization
-    is based purely on the power flux at the boundaries of the simulation (and
-    is thus independent of the material values within the simulation domain).
+    In 3D, power normalization is based on the power flux at the boundaries of
+    the simulation. If the FDTD solver is created with complex_eps=True, the
+    power absorbed by lossy materials is included as well (see
+    fdtd.FDTD.get_source_power and fomutils.power_norm_dFdx_3D).
     """
 
     def __init__(self, sim, step=1e-8):

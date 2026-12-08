@@ -1,0 +1,40 @@
+# Updates EMopt inside the existing image, nothing else:
+#   pulls the current master of github.com/psunsd/emopt into /home/emopt,
+#   reinstalls the Python package, recompiles the CUDA libraries (makecu.sh)
+#   and refreshes the copy in /opt/emopt_local that the farm uses.
+# OpenMPI, PETSc/SLEPc, PyTorch and all other packages stay those of the base image.
+#
+# Build (always with --no-cache, or docker reuses the old "git fetch" layer):
+#   docker build --no-cache -f Dockerfile_CUDA12.2.2_homecp_update -t psunsd/emopt-gpu:cuda12.2.2_homecp .
+FROM psunsd/emopt-gpu:cuda12.2.2_homecp
+
+ARG EGG=emopt-2023.1.16-py3.8.egg
+ARG HOME_SITE=/home/.local/lib/python3.8/site-packages
+ARG OPT_SITE=/opt/emopt_local/lib/python3.8/site-packages
+
+# 1. source: current master
+RUN cd /home/emopt && git fetch origin && git reset --hard origin/master && git log -1 --format='EMopt commit %H %cd'
+
+# 2. stop here if master does not have the complex permittivity yet
+RUN grep -q 'kernel_update_E_bulk<true>' /home/emopt/src/fdtd.cu && \
+    grep -q 'def get_absorbed_power' /home/emopt/emopt/fdtd.py
+
+# 3. install and compile exactly as in the original build: with the /home
+#    environment, so that setup.py and makecu.sh write to /home/.local as before
+RUN cd /home/emopt && \
+    PYTHONPATH=$HOME_SITE:$HOME_SITE/$EGG PETSC_DIR=/home/.emopt SLEPC_DIR=/home/.emopt \
+    python3.8 setup.py install --user
+
+# 4. CUDA libraries; stop if makecu.sh did not put freshly built ones into the package
+RUN cd /home/emopt/src && touch /tmp/before_makecu && sleep 2 && \
+    PYTHONPATH=$HOME_SITE:$HOME_SITE/$EGG PETSC_DIR=/home/.emopt SLEPC_DIR=/home/.emopt \
+    bash makecu.sh && \
+    test $HOME_SITE/$EGG/emopt/FDTD.so -nt /tmp/before_makecu && \
+    test $HOME_SITE/$EGG/emopt/Grid.so -nt /tmp/before_makecu && \
+    grep -q 'def get_absorbed_power' $HOME_SITE/$EGG/emopt/fdtd.py
+
+# 5. refresh the copy the farm uses (only the EMopt egg; the rest is unchanged)
+RUN rm -rf $OPT_SITE/$EGG && cp -r $HOME_SITE/$EGG $OPT_SITE/ && \
+    grep -q 'def get_absorbed_power' $OPT_SITE/$EGG/emopt/fdtd.py && \
+    cmp $HOME_SITE/$EGG/emopt/FDTD.so $OPT_SITE/$EGG/emopt/FDTD.so && \
+    ls -l $OPT_SITE/$EGG/emopt/FDTD.so $OPT_SITE/$EGG/emopt/Grid.so
